@@ -10,6 +10,7 @@ import type { OpenWikiRunEvent } from "./agent/types.js";
 const OPENWIKI_AGENTS_SNIPPET_START = "<!-- OPENWIKI:START -->";
 const OPENWIKI_AGENTS_SNIPPET_END = "<!-- OPENWIKI:END -->";
 const DEFAULT_CODE_MODE_CRON = "0 8 * * *";
+const LEGACY_OPENWIKI_HEADING = "## OpenWiki";
 
 // Root agent-instruction files OpenWiki keeps pointed at the generated wiki.
 // Each is created when missing and refreshed in place when already present.
@@ -192,14 +193,100 @@ async function writeCodeModeAgentSnippet(
     }
   }
 
-  const startIndex = currentContent.indexOf(OPENWIKI_AGENTS_SNIPPET_START);
-  const endIndex = currentContent.indexOf(OPENWIKI_AGENTS_SNIPPET_END);
-  const nextContent =
-    startIndex !== -1 && endIndex !== -1 && endIndex > startIndex
-      ? `${currentContent.slice(0, startIndex)}${snippet}${currentContent.slice(endIndex + OPENWIKI_AGENTS_SNIPPET_END.length)}`
-      : `${currentContent.trimEnd()}${currentContent.trim().length > 0 ? "\n\n" : ""}${snippet}\n`;
+  await writeFile(
+    agentsPath,
+    upsertCodeModeAgentSnippet(currentContent, snippet),
+    "utf8",
+  );
+}
 
-  await writeFile(agentsPath, nextContent, "utf8");
+/**
+ * Put exactly one OpenWiki section in an agent-instruction file.
+ *
+ * A legacy *unmarked* `## OpenWiki` section — written before the
+ * OPENWIKI:START/END markers existed, or hand-copied — is removed first,
+ * whether or not the managed block is also present (#361). That ordering is the
+ * fix: previously the marker branch returned early, refreshing the managed block
+ * and leaving the legacy section untouched forever, so the two contradictory
+ * sections were preserved by every subsequent run rather than converging.
+ * openwiki's own AGENTS.md and CLAUDE.md are in that state today.
+ */
+export function upsertCodeModeAgentSnippet(
+  content: string,
+  snippet: string,
+): string {
+  const cleaned = removeLegacyOpenWikiSection(content);
+
+  const startIndex = cleaned.indexOf(OPENWIKI_AGENTS_SNIPPET_START);
+  const endIndex = cleaned.indexOf(OPENWIKI_AGENTS_SNIPPET_END);
+
+  if (startIndex !== -1 && endIndex !== -1 && endIndex > startIndex) {
+    return `${cleaned.slice(0, startIndex)}${snippet}${cleaned.slice(endIndex + OPENWIKI_AGENTS_SNIPPET_END.length)}`;
+  }
+
+  return `${cleaned.trimEnd()}${cleaned.trim().length > 0 ? "\n\n" : ""}${snippet}\n`;
+}
+
+/**
+ * Strip an unmarked `## OpenWiki` section, leaving everything else intact.
+ *
+ * The section runs from its heading to the next heading at the same or a higher
+ * level (`# ` / `## `), or to end of file; deeper headings (`### `) belong to it.
+ * A heading inside the OPENWIKI:START/END block is skipped — that one is managed
+ * and the caller replaces it wholesale.
+ *
+ * Only an exact `## OpenWiki` heading matches. `## OpenWiki Setup` and friends
+ * are left alone: guessing at near-matches would delete content a user wrote.
+ */
+export function removeLegacyOpenWikiSection(content: string): string {
+  const markerStart = content.indexOf(OPENWIKI_AGENTS_SNIPPET_START);
+  const markerEnd = content.indexOf(OPENWIKI_AGENTS_SNIPPET_END);
+  const hasMarkers = markerStart !== -1 && markerEnd !== -1 && markerEnd > markerStart;
+
+  const lines = content.split(/\r?\n/u);
+
+  // Character offset of each line start, so a heading can be tested against the
+  // marker span without re-scanning the string.
+  const offsets: number[] = [];
+  let cursor = 0;
+  for (const line of lines) {
+    offsets.push(cursor);
+    cursor += line.length + 1;
+  }
+
+  const headingIndex = lines.findIndex((line, index) => {
+    if (line.trimEnd() !== LEGACY_OPENWIKI_HEADING) {
+      return false;
+    }
+    if (!hasMarkers) {
+      return true;
+    }
+    const offset = offsets[index] ?? 0;
+    return offset < markerStart || offset > markerEnd;
+  });
+
+  if (headingIndex === -1) {
+    return content;
+  }
+
+  let endIndex = lines.length;
+  for (let index = headingIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    // The managed block ends the legacy section even without a heading between
+    // them, so a legacy section sitting directly above the markers is bounded.
+    if (/^#{1,2} \S/u.test(line) || line.includes(OPENWIKI_AGENTS_SNIPPET_START)) {
+      endIndex = index;
+      break;
+    }
+  }
+
+  const before = lines.slice(0, headingIndex).join("\n").trimEnd();
+  const after = lines.slice(endIndex).join("\n").trimStart();
+
+  if (before.length === 0) {
+    return after.length > 0 ? `${after}\n` : "";
+  }
+  return after.length > 0 ? `${before}\n\n${after}\n` : `${before}\n`;
 }
 
 function createCodeModeWorkflow(cronExpression: string): string {
